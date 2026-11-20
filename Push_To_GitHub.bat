@@ -1,34 +1,35 @@
 @echo off
-title Push AI Roadmap Tracker to GitHub
+title Push AI Roadmap Tracker to GitHub - Osama & Morshid
 echo ========================================================
-echo    Pushing AI Roadmap Tracker to GitHub
+echo    Pushing AI Roadmap Tracker to GitHub (osama409)
 echo ========================================================
 echo.
 set "PATH=%LOCALAPPDATA%\MinGit\cmd;%PATH%"
 
-git remote get-url origin >nul 2>&1
-if %ERRORLEVEL% NEQ 0 (
-    echo Please enter your GitHub Username (e.g. your-github-name):
-    set /p GH_USER="GitHub Username: "
-    git remote add origin https://github.com/%GH_USER%/roadmap-application.git
-    echo.
-    echo Remote added: https://github.com/%GH_USER%/roadmap-application.git
-)
-
+git remote remove origin >nul 2>&1
+git remote add origin https://github.com/osama409/roadmap-application.git
+echo Target Repository: https://github.com/osama409/roadmap-application.git
+echo Branch: main
 echo.
-echo Pushing to GitHub (main branch)...
-echo (Note: When prompted for password, use your GitHub Personal Access Token)
+echo ========================================================
+echo   Pushing code to GitHub...
+echo   When Git asks for credentials:
+echo     1. Username: osama409
+echo     2. Password: Enter your GitHub Personal Access Token (PAT)
+echo        (Generate token: https://github.com/settings/tokens)
+echo ========================================================
 echo.
 git push -u origin main
-
+echo.
 if %ERRORLEVEL% EQU 0 (
-    echo.
     echo ========================================================
-    echo   SUCCESS! Your application has been pushed to GitHub!
+    echo   SUCCESS! All files are live on GitHub:
+    echo   https://github.com/osama409/roadmap-application
     echo ========================================================
 ) else (
-    echo.
-    echo Push encountered an error. Please check your credentials or repo URL.
+    echo ========================================================
+    echo   Push encountered an authentication issue.
+    echo ========================================================
 )
 echo.
 pause
