@@ -10,6 +10,10 @@ const LEGACY_STORAGE_KEY = 'GENAI_AGENTIC_ROADMAP_V2_DATA';
 const ACTIVE_USER_KEY = 'AI_ROADMAP_ACTIVE_USER';
 const CLOUD_CONFIG_KEY = 'AI_ROADMAP_CLOUD_CONFIG';
 
+// Optional default Firebase Realtime Database URL shared across all devices
+// Example: 'https://your-project-default-rtdb.firebaseio.com'
+const DEFAULT_FIREBASE_URL = 'https://generative-ai-f929e-default-rtdb.firebaseio.com';
+
 // Factory for Default User Structure
 function createDefaultUser(id, name, nameAr, avatar, color, role) {
   return {
@@ -26,6 +30,7 @@ function createDefaultUser(id, name, nameAr, avatar, color, role) {
     career: {},         // { careerId: boolean }
     studySessions: 0,
     streakDays: 1,
+    updatedAt: 0,
     lastActiveDate: new Date().toISOString().split('T')[0],
     startDate: new Date().toISOString().split('T')[0]
   };
@@ -40,7 +45,7 @@ let appData = {
     'morshid': createDefaultUser('morshid', 'Morshid', 'مُرشِد', '⚡', '#10b981', 'Study Partner & AI Challenger')
   },
   cloudConfig: {
-    firebaseUrl: '',
+    firebaseUrl: DEFAULT_FIREBASE_URL,
     autoSync: true,
     serverUrl: '',
     lastSynced: null
@@ -53,6 +58,49 @@ let searchQuery = '';
 let expandedWeeks = new Set(['m1-w1']); // Default expand first week
 let autoSyncTimer = null;
 let toastTimeout = null;
+let needsInitialIdentitySelection = false;
+let hasPendingLocalSync = false;
+const pendingCheerUsers = new Set();
+
+function normalizeFirebaseBaseUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  let clean = rawUrl.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(clean)) return '';
+  clean = clean.replace(/\/?\.json$/i, '').replace(/\/+$/, '');
+  if (!/\/roadmap$/i.test(clean)) {
+    clean += '/roadmap';
+  }
+  return clean;
+}
+
+function getFirebaseRootUrl(rawUrl) {
+  const base = normalizeFirebaseBaseUrl(rawUrl);
+  return base ? base.replace(/\/roadmap$/i, '') : '';
+}
+
+function hasUserProgress(user) {
+  if (!user) return false;
+  const hasTasks = Object.values(user.tasks || {}).some(Boolean);
+  const hasProjects = Object.values(user.projects || {}).some(p => p && (p.completed || (p.githubUrl && p.githubUrl.trim()) || (p.demoUrl && p.demoUrl.trim()) || (p.notes && p.notes.trim())));
+  const hasNotes = Object.values(user.notes || {}).some(v => typeof v === 'string' && v.trim().length > 0);
+  const hasCareer = Object.values(user.career || {}).some(Boolean);
+  return hasTasks || hasProjects || hasNotes || hasCareer || (user.studySessions || 0) > 0;
+}
+
+function markActiveUserDirty() {
+  const activeUser = getActiveUser();
+  if (activeUser) {
+    activeUser.updatedAt = Date.now();
+  }
+  hasPendingLocalSync = true;
+}
+
+function canUseOriginPythonServer() {
+  if (!window.location.protocol.startsWith('http')) return false;
+  const host = window.location.hostname;
+  if (/\.(github\.io|vercel\.app|netlify\.app|pages\.dev)$/i.test(host)) return false;
+  return true;
+}
 
 // ==========================================================================
 // State Initialization & Migration
@@ -61,15 +109,24 @@ function loadState() {
   try {
     // 1. Load active user preference for this device
     const savedActiveUser = localStorage.getItem(ACTIVE_USER_KEY);
+    needsInitialIdentitySelection = !savedActiveUser;
     if (savedActiveUser) {
       appData.activeUserId = savedActiveUser;
       appData.viewingUserId = savedActiveUser;
     }
 
-    // 2. Load cloud configuration
+    // 2. Load cloud configuration (and optional ?db= invite query param)
     const savedCloud = localStorage.getItem(CLOUD_CONFIG_KEY);
     if (savedCloud) {
       appData.cloudConfig = { ...appData.cloudConfig, ...JSON.parse(savedCloud) };
+    }
+    if (!appData.cloudConfig.firebaseUrl && DEFAULT_FIREBASE_URL) {
+      appData.cloudConfig.firebaseUrl = DEFAULT_FIREBASE_URL;
+    }
+    const urlParams = new URLSearchParams(window.location.search);
+    const dbParam = urlParams.get('db');
+    if (dbParam && getFirebaseRootUrl(dbParam)) {
+      appData.cloudConfig.firebaseUrl = getFirebaseRootUrl(dbParam);
     }
 
     // 3. Load multi-user data
@@ -99,13 +156,13 @@ function loadState() {
             career: parsedLegacy.career || {},
             studySessions: parsedLegacy.studySessions || 0,
             streakDays: parsedLegacy.streakDays || 1,
+            updatedAt: Date.now(),
             lastActiveDate: parsedLegacy.lastActiveDate || new Date().toISOString().split('T')[0]
           };
         } catch (e) {
           console.warn("Could not migrate legacy state:", e);
         }
       }
-      saveState();
     }
 
     // 4. Streak Calculation for current active user
@@ -123,20 +180,23 @@ function loadState() {
         }
       }
       currentUser.lastActiveDate = today;
-      saveState();
     }
+
+    saveState({ skipActiveUserKey: needsInitialIdentitySelection });
 
   } catch (e) {
     console.error("Error loading application state:", e);
   }
 }
 
-function saveState() {
+function saveState(options = {}) {
   try {
     localStorage.setItem(STORAGE_KEY_MULTI, JSON.stringify({
       users: appData.users
     }));
-    localStorage.setItem(ACTIVE_USER_KEY, appData.activeUserId);
+    if (!options.skipActiveUserKey && !needsInitialIdentitySelection) {
+      localStorage.setItem(ACTIVE_USER_KEY, appData.activeUserId);
+    }
     localStorage.setItem(CLOUD_CONFIG_KEY, JSON.stringify(appData.cloudConfig));
   } catch (e) {
     console.error("Error saving state:", e);
@@ -159,7 +219,7 @@ function isReadOnly() {
 // ==========================================================================
 // DOM Ready & Startup
 // ==========================================================================
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   loadState();
   initThemeAndUI();
   renderHeaderIdentity();
@@ -174,9 +234,14 @@ document.addEventListener('DOMContentLoaded', () => {
   initConfetti();
   initAutoSync();
 
-  // Try initial silent sync if configured
-  if (appData.cloudConfig.firebaseUrl || window.location.protocol.startsWith('http')) {
-    syncNow(true);
+  // Try initial silent sync if configured (pull-only if first visit so new devices don't overwrite cloud)
+  if (appData.cloudConfig.firebaseUrl || appData.cloudConfig.serverUrl || canUseOriginPythonServer()) {
+    await syncNow(true, { pullOnly: needsInitialIdentitySelection });
+  }
+
+  // On a fresh device/browser, prompt the user to select who they are (or add themselves)
+  if (needsInitialIdentitySelection) {
+    openSwitchUserModal();
   }
 });
 
@@ -281,6 +346,7 @@ function renderHeaderIdentity() {
 // Switch who is using this device (Active User)
 function switchActiveUser(userId) {
   if (!appData.users[userId]) return;
+  needsInitialIdentitySelection = false;
   appData.activeUserId = userId;
   appData.viewingUserId = userId;
   saveState();
@@ -295,6 +361,10 @@ function switchActiveUser(userId) {
   closeModal('switch-user-modal');
   showToast(`👤 مرحباً بك! أنت الآن مسجل كـ ${appData.users[userId].nameAr}. كل التعديلات ستسجل باسمك.`, '👑');
   playTickTone();
+
+  if (appData.cloudConfig.firebaseUrl) {
+    syncNow(true);
+  }
 }
 
 // Switch who we are inspecting on screen (Viewing User)
@@ -328,7 +398,7 @@ function openSwitchUserModal() {
   if (!container) return;
 
   container.innerHTML = Object.values(appData.users).map(u => {
-    const isCurrent = u.id === appData.activeUserId;
+    const isCurrent = !needsInitialIdentitySelection && u.id === appData.activeUserId;
     return `
       <div class="glass-card" style="padding:12px 16px; display:flex; justify-content:space-between; align-items:center; cursor:pointer; border-color:${isCurrent ? 'var(--accent-blue)' : 'var(--border-color)'}; background:${isCurrent ? 'rgba(59, 130, 246, 0.15)' : 'rgba(255, 255, 255, 0.03)'};" onclick="switchActiveUser('${u.id}')">
         <div style="display:flex; align-items:center; gap:12px;">
@@ -417,9 +487,11 @@ function renderChallengeArena() {
     };
   });
 
-  // 2. Head to Head calculation (Osama vs Morshid or top 2)
-  const u1 = userStats.find(s => s.user.id === 'osama') || userStats[0];
-  const u2 = userStats.find(s => s.user.id === 'morshid') || userStats[1];
+  // 2. Head to Head calculation (top 2 leaders when >2 users have progress, else Osama vs Morshid)
+  const ranked = [...userStats].sort((a, b) => b.completedTasks - a.completedTasks);
+  const useTopLeaders = userStats.length > 2 && ranked[0].completedTasks > 0;
+  const u1 = useTopLeaders ? ranked[0] : (userStats.find(s => s.user.id === 'osama') || userStats[0]);
+  const u2 = useTopLeaders ? ranked[1] : (userStats.find(s => s.user.id === 'morshid') || userStats[1]);
 
   const h2hMsg = document.getElementById('h2h-message');
   const h2hBar1 = document.getElementById('h2h-bar-user1');
@@ -525,8 +597,8 @@ function sendCheer(userId) {
 
   targetUser.cheers = (targetUser.cheers || 0) + 1;
   saveState();
-  triggerDebouncedCloudSync();
   renderChallengeArena();
+  pushCheerToCloud(userId);
 
   triggerConfetti();
   playSuccessChord();
@@ -538,27 +610,77 @@ function sendCheer(userId) {
   }
 }
 
+async function pushCheerToCloud(userId) {
+  const baseUrl = normalizeFirebaseBaseUrl(appData.cloudConfig.firebaseUrl);
+  if (!baseUrl) {
+    triggerDebouncedCloudSync();
+    return;
+  }
+
+  pendingCheerUsers.add(userId);
+  try {
+    const cheerUrl = `${baseUrl}/users/${encodeURIComponent(userId)}/cheers.json`;
+    const getRes = await fetch(cheerUrl);
+    let nextCheers = appData.users[userId]?.cheers || 1;
+    if (getRes.ok) {
+      const cloudCheers = await getRes.json();
+      if (typeof cloudCheers === 'number' && !Number.isNaN(cloudCheers)) {
+        nextCheers = Math.max(cloudCheers + 1, nextCheers);
+      }
+    }
+    const putRes = await fetch(cheerUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nextCheers)
+    });
+    if (putRes.ok && appData.users[userId]) {
+      appData.users[userId].cheers = nextCheers;
+      saveState();
+      renderChallengeArena();
+    }
+  } catch (err) {
+    console.warn("Cheer cloud push note:", err);
+  } finally {
+    pendingCheerUsers.delete(userId);
+  }
+}
+
 // Add New Friend Handler
-function openAddFriendModal() {
+function openAddFriendModal(activateAfterCreate = false) {
+  const switchBox = document.getElementById('friend-switch-to-me');
+  if (switchBox) {
+    switchBox.checked = Boolean(activateAfterCreate || needsInitialIdentitySelection);
+  }
   openModal('add-friend-modal');
 }
 
-function handleAddFriendSubmit(event) {
+async function handleAddFriendSubmit(event) {
   event.preventDefault();
   const name = document.getElementById('friend-name-input').value.trim();
   const role = document.getElementById('friend-role-input').value.trim();
   const avatar = document.getElementById('friend-emoji-input').value || '⚡';
   const color = document.getElementById('friend-color-input').value || '#3b82f6';
+  const shouldSwitchToNew = document.getElementById('friend-switch-to-me')?.checked;
 
   if (!name) return;
 
-  // Generate unique ID
-  const cleanId = name.toLowerCase().replace(/[^a-z0-9]/g, '') || ('friend_' + Date.now().toString(36));
-  const uniqueId = appData.users[cleanId] ? (cleanId + '_' + Math.floor(Math.random() * 100)) : cleanId;
+  // Generate unique Firebase-safe ID
+  const asciiPart = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cleanId = asciiPart || ('friend_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5));
+  const uniqueId = appData.users[cleanId] ? (cleanId + '_' + Math.floor(Math.random() * 1000)) : cleanId;
 
-  appData.users[uniqueId] = createDefaultUser(uniqueId, name, name, avatar, color, role);
+  const newUser = createDefaultUser(uniqueId, name, name, avatar, color, role);
+  newUser.isCustom = true;
+  newUser.updatedAt = Date.now();
+  appData.users[uniqueId] = newUser;
+
+  if (shouldSwitchToNew) {
+    needsInitialIdentitySelection = false;
+    appData.activeUserId = uniqueId;
+    appData.viewingUserId = uniqueId;
+  }
+
   saveState();
-  triggerDebouncedCloudSync();
 
   closeModal('add-friend-modal');
   document.getElementById('add-friend-form').reset();
@@ -566,9 +688,29 @@ function handleAddFriendSubmit(event) {
   renderHeaderIdentity();
   renderChallengeArena();
   renderViewingTabs();
+  renderRoadmap();
+  renderCareerSection();
+  updateAnalytics();
   triggerConfetti();
   playSuccessChord();
   showToast(`🎉 تم إضافة ${name} إلى التحدي بنجاح! نورت الرحلة 🚀`, '🤝');
+
+  // Immediately push new friend profile to Firebase if configured
+  const baseUrl = normalizeFirebaseBaseUrl(appData.cloudConfig.firebaseUrl);
+  if (baseUrl) {
+    try {
+      await fetch(`${baseUrl}/users/${encodeURIComponent(uniqueId)}.json`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newUser)
+      });
+      syncNow(true);
+    } catch (err) {
+      console.warn("Friend cloud push note:", err);
+    }
+  } else {
+    triggerDebouncedCloudSync();
+  }
 }
 
 // ==========================================================================
@@ -798,9 +940,11 @@ function toggleTask(taskId, event) {
     return;
   }
 
+  needsInitialIdentitySelection = false;
   const activeUser = getActiveUser();
   if (!activeUser.tasks) activeUser.tasks = {};
   activeUser.tasks[taskId] = !activeUser.tasks[taskId];
+  markActiveUserDirty();
   saveState();
   triggerDebouncedCloudSync();
 
@@ -826,9 +970,11 @@ function toggleWeekAccordion(weekId) {
 
 function saveWeekNotes(weekId, text) {
   if (isReadOnly()) return;
+  needsInitialIdentitySelection = false;
   const activeUser = getActiveUser();
   if (!activeUser.notes) activeUser.notes = {};
   activeUser.notes[weekId] = text;
+  markActiveUserDirty();
   saveState();
   triggerDebouncedCloudSync();
 }
@@ -840,12 +986,14 @@ function toggleProjectCompleted(projId) {
     return;
   }
 
+  needsInitialIdentitySelection = false;
   const activeUser = getActiveUser();
   if (!activeUser.projects) activeUser.projects = {};
   if (!activeUser.projects[projId]) {
     activeUser.projects[projId] = { completed: false, githubUrl: '', demoUrl: '', notes: '' };
   }
   activeUser.projects[projId].completed = !activeUser.projects[projId].completed;
+  markActiveUserDirty();
   saveState();
   triggerDebouncedCloudSync();
 
@@ -862,12 +1010,14 @@ function toggleProjectCompleted(projId) {
 
 function saveProjectField(projId, field, val) {
   if (isReadOnly()) return;
+  needsInitialIdentitySelection = false;
   const activeUser = getActiveUser();
   if (!activeUser.projects) activeUser.projects = {};
   if (!activeUser.projects[projId]) {
     activeUser.projects[projId] = { completed: false, githubUrl: '', demoUrl: '', notes: '' };
   }
   activeUser.projects[projId][field] = val;
+  markActiveUserDirty();
   saveState();
   triggerDebouncedCloudSync();
 }
@@ -899,9 +1049,11 @@ function toggleCareerItem(itemId) {
     playLockedTone();
     return;
   }
+  needsInitialIdentitySelection = false;
   const activeUser = getActiveUser();
   if (!activeUser.career) activeUser.career = {};
   activeUser.career[itemId] = !activeUser.career[itemId];
+  markActiveUserDirty();
   saveState();
   triggerDebouncedCloudSync();
   renderCareerSection();
@@ -1107,7 +1259,12 @@ function renderComparisonTable() {
 // Cloud Sync & Realtime Backend Integration
 // ==========================================================================
 let syncDebounceTimer = null;
+let activeSyncPromise = null;
+let syncQueued = false;
+let queuedSyncSilent = true;
+
 function triggerDebouncedCloudSync() {
+  if (appData.cloudConfig.autoSync === false && appData.cloudConfig.firebaseUrl) return;
   clearTimeout(syncDebounceTimer);
   syncDebounceTimer = setTimeout(() => {
     syncNow(true);
@@ -1116,16 +1273,42 @@ function triggerDebouncedCloudSync() {
 
 function initAutoSync() {
   if (autoSyncTimer) clearInterval(autoSyncTimer);
-  // Auto check for updates every 20 seconds if firebase or server is configured
+  // Auto check for updates every 15 seconds if firebase or server is configured
   autoSyncTimer = setInterval(() => {
-    if (appData.cloudConfig.firebaseUrl || appData.cloudConfig.serverUrl || window.location.protocol.startsWith('http')) {
+    if (appData.cloudConfig.firebaseUrl) {
+      if (appData.cloudConfig.autoSync !== false) {
+        syncNow(true);
+      }
+    } else if (appData.cloudConfig.serverUrl || canUseOriginPythonServer()) {
       syncNow(true);
     }
-  }, 20000);
+  }, 15000);
 }
 
-// Main Sync Function (Firebase or Python Server)
-async function syncNow(isSilent = false) {
+// Main Sync Function (Firebase or Python Server) — serializes concurrent calls cleanly
+function syncNow(isSilent = false, options = {}) {
+  if (activeSyncPromise) {
+    syncQueued = true;
+    if (!isSilent) queuedSyncSilent = false;
+    return activeSyncPromise;
+  }
+
+  const p = runSyncNow(isSilent, options).finally(() => {
+    activeSyncPromise = null;
+    if (syncQueued) {
+      const nextSilent = queuedSyncSilent;
+      syncQueued = false;
+      queuedSyncSilent = true;
+      return syncNow(nextSilent);
+    }
+  });
+  activeSyncPromise = p;
+  return p;
+}
+
+async function runSyncNow(isSilent = false, options = {}) {
+  clearTimeout(syncDebounceTimer);
+  const pullOnly = Boolean(options.pullOnly);
   const quickBtn = document.getElementById('sync-quick-btn');
   const dot = document.getElementById('sync-indicator-dot');
   const quickText = document.getElementById('sync-quick-text');
@@ -1139,45 +1322,99 @@ async function syncNow(isSilent = false) {
 
   try {
     // 1. Try Firebase Realtime Database if configured
-    if (appData.cloudConfig.firebaseUrl) {
-      let baseUrl = appData.cloudConfig.firebaseUrl.trim().replace(/\/+$/, '');
-      if (!baseUrl.endsWith('.json')) {
-        // e.g. https://my-rtdb.firebaseio.com -> https://my-rtdb.firebaseio.com/roadmap
-        if (!baseUrl.includes('/roadmap')) baseUrl += '/roadmap';
+    const baseUrl = normalizeFirebaseBaseUrl(appData.cloudConfig.firebaseUrl);
+    if (baseUrl) {
+      // Pull-first strategy so a fresh device never overwrites existing cloud progress
+      const getRes = await fetch(`${baseUrl}/users.json`);
+      if (!getRes.ok) {
+        throw new Error(`Firebase read failed (${getRes.status})`);
       }
 
-      const activeUser = getActiveUser();
+      const cloudUsers = await getRes.json();
+      const cloudMap = (cloudUsers && typeof cloudUsers === 'object') ? cloudUsers : {};
+      const activeId = appData.activeUserId;
+      let activeNeedsPush = false;
 
-      // Upload my active user state
-      await fetch(`${baseUrl}/users/${appData.activeUserId}.json`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(activeUser)
-      });
+      // Merge all users returned from Firebase
+      for (const uid in cloudMap) {
+        const cloudUser = cloudMap[uid];
+        if (!cloudUser) continue;
 
-      // Fetch all users to get friend's latest updates
-      const res = await fetch(`${baseUrl}/users.json`);
-      if (res.ok) {
-        const cloudUsers = await res.json();
-        if (cloudUsers && typeof cloudUsers === 'object') {
-          for (const uid in cloudUsers) {
-            if (cloudUsers[uid]) {
-              // If it's another user, update their data
-              if (uid !== appData.activeUserId) {
-                appData.users[uid] = {
-                  ...createDefaultUser(uid, cloudUsers[uid].name || uid, cloudUsers[uid].nameAr || uid, cloudUsers[uid].avatar, cloudUsers[uid].color, cloudUsers[uid].role),
-                  ...cloudUsers[uid]
-                };
-              }
-            }
+        if (uid !== activeId) {
+          const localUser = appData.users[uid];
+          const mergedCheers = pendingCheerUsers.has(uid)
+            ? Math.max(localUser?.cheers || 0, cloudUser.cheers || 0)
+            : (cloudUser.cheers ?? localUser?.cheers ?? 0);
+
+          appData.users[uid] = {
+            ...createDefaultUser(uid, cloudUser.name || uid, cloudUser.nameAr || uid, cloudUser.avatar, cloudUser.color, cloudUser.role),
+            ...cloudUser,
+            cheers: mergedCheers
+          };
+        } else {
+          const localUser = getActiveUser();
+          const localUpdatedAt = localUser.updatedAt || 0;
+          const cloudUpdatedAt = cloudUser.updatedAt || 0;
+          const localHasProgress = hasUserProgress(localUser);
+          const cloudHasProgress = hasUserProgress(cloudUser);
+
+          const shouldCloudWin = pullOnly
+            || (!hasPendingLocalSync && cloudUpdatedAt > localUpdatedAt)
+            || (!localHasProgress && cloudHasProgress && !localUser.resetAt);
+
+          if (shouldCloudWin) {
+            appData.users[uid] = {
+              ...createDefaultUser(uid, cloudUser.name || uid, cloudUser.nameAr || uid, cloudUser.avatar, cloudUser.color, cloudUser.role),
+              ...cloudUser,
+              cheers: Math.max(localUser.cheers || 0, cloudUser.cheers || 0)
+            };
+            hasPendingLocalSync = false;
+          } else {
+            localUser.cheers = Math.max(localUser.cheers || 0, cloudUser.cheers || 0);
+            activeNeedsPush = !pullOnly;
           }
-          saveState();
-          syncSuccess = true;
         }
       }
-    } 
+
+      // If active user doesn't exist in cloud yet, push unless we're in pull-only identity prompt
+      if (!cloudMap[activeId] && !pullOnly) {
+        activeNeedsPush = true;
+      }
+
+      if (activeNeedsPush && !pullOnly) {
+        const activeUser = getActiveUser();
+        const putRes = await fetch(`${baseUrl}/users/${encodeURIComponent(activeId)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(activeUser)
+        });
+        if (!putRes.ok) {
+          throw new Error(`Firebase write failed (${putRes.status})`);
+        }
+        hasPendingLocalSync = false;
+      }
+
+      // Also push any locally created custom friends or unsynced profiles missing on cloud
+      if (!pullOnly) {
+        for (const uid in appData.users) {
+          if (uid === activeId || cloudMap[uid]) continue;
+          const u = appData.users[uid];
+          if (u && (u.isCustom || hasUserProgress(u) || (u.updatedAt || 0) > 0)) {
+            await fetch(`${baseUrl}/users/${encodeURIComponent(uid)}.json`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(u)
+            });
+          }
+        }
+      }
+
+      appData.cloudConfig.lastSynced = new Date().toISOString();
+      saveState({ skipActiveUserKey: needsInitialIdentitySelection });
+      syncSuccess = true;
+    }
     // 2. Try Python server API (/api/sync)
-    else if (window.location.protocol.startsWith('http') || appData.cloudConfig.serverUrl) {
+    else if (appData.cloudConfig.serverUrl || canUseOriginPythonServer()) {
       const serverBase = (appData.cloudConfig.serverUrl || window.location.origin).replace(/\/+$/, '');
       const activeUser = getActiveUser();
 
@@ -1202,7 +1439,8 @@ async function syncNow(isSilent = false) {
               };
             }
           }
-          saveState();
+          appData.cloudConfig.lastSynced = new Date().toISOString();
+          saveState({ skipActiveUserKey: needsInitialIdentitySelection });
           syncSuccess = true;
         }
       }
@@ -1217,15 +1455,19 @@ async function syncNow(isSilent = false) {
       if (quickText) quickText.textContent = 'متزامن سحابياً';
       if (quickBtn) quickBtn.classList.add('connected');
       if (statusBtn) statusBtn.classList.add('btn-success');
+      renderHeaderIdentity();
       renderChallengeArena();
       renderViewingTabs();
       renderRoadmap();
+      renderCareerSection();
       updateAnalytics();
       if (!isSilent) showToast('☁️ تم مزامنة البيانات سحابياً بنجاح!', '✅');
     } else {
       if (dot) dot.textContent = '⚪';
       if (quickText) quickText.textContent = 'مزامنة فورية';
-      if (!isSilent) showToast('💡 البيانات محفوظة محلياً. لمزامنة أسامة ومرشد سحابياً، أضف رابط Firebase من زر المزامنة!', '☁️', 5000);
+      if (quickBtn) quickBtn.classList.remove('connected');
+      if (statusBtn) statusBtn.classList.remove('btn-success');
+      if (!isSilent) showToast('💡 البيانات محفوظة محلياً. لمزامنة الفريق سحابياً، أضف رابط Firebase من زر المزامنة!', '☁️', 5000);
     }
   }
 }
@@ -1235,10 +1477,20 @@ function openCloudSyncModal() {
   const firebaseInput = document.getElementById('firebase-url-input');
   const serverInput = document.getElementById('server-url-input');
   const autoSyncBox = document.getElementById('firebase-auto-sync');
+  const inviteBtn = document.getElementById('btn-copy-invite-link');
+  const statusHint = document.getElementById('firebase-connection-status');
 
   if (firebaseInput) firebaseInput.value = appData.cloudConfig.firebaseUrl || '';
-  if (serverInput) serverInput.value = appData.cloudConfig.serverUrl || (window.location.protocol.startsWith('http') ? window.location.origin : '');
+  if (serverInput) serverInput.value = appData.cloudConfig.serverUrl || (canUseOriginPythonServer() ? window.location.origin : '');
   if (autoSyncBox) autoSyncBox.checked = appData.cloudConfig.autoSync !== false;
+  if (inviteBtn) inviteBtn.style.display = getFirebaseRootUrl(appData.cloudConfig.firebaseUrl) ? 'inline-flex' : 'none';
+  if (statusHint) {
+    if (getFirebaseRootUrl(appData.cloudConfig.firebaseUrl)) {
+      statusHint.innerHTML = `<span style="color:#34d399;">🟢 مربوط حالياً بـ: <code>${getFirebaseRootUrl(appData.cloudConfig.firebaseUrl)}</code></span>`;
+    } else {
+      statusHint.innerHTML = `<span style="color:var(--text-dim);">⚪ غير مربوط بقاعدة بيانات سحابية بعد.</span>`;
+    }
+  }
 
   openModal('cloud-sync-modal');
 }
@@ -1258,17 +1510,26 @@ function switchSyncTab(tabName) {
 async function saveAndTestFirebase() {
   const input = document.getElementById('firebase-url-input');
   if (!input) return;
-  let url = input.value.trim();
-  if (!url) {
+  const rawUrl = input.value.trim();
+  if (!rawUrl) {
     alert('يرجى إدخال رابط Firebase Realtime Database أولاً.');
+    return;
+  }
+
+  const testUrl = normalizeFirebaseBaseUrl(rawUrl);
+  const rootUrl = getFirebaseRootUrl(rawUrl);
+  if (rawUrl.includes('console.firebase.google.com')) {
+    alert('ده رابط لوحة التحكم (Firebase Console) مش رابط قاعدة البيانات.\nانسخ الرابط اللي بيظهر فوق الجدول في Realtime Database واللي بينتهي بـ .firebaseio.com أو .firebasedatabase.app');
+    return;
+  }
+  if (!testUrl || !rootUrl) {
+    alert('الرابط غير صالح. تأكد أنه يبدأ بـ https:// مثل:\nhttps://ai-roadmap-team-default-rtdb.firebaseio.com');
     return;
   }
 
   showToast('⏳ جاري اختبار الاتصال بقاعدة بيانات Firebase...', '🔍');
 
   try {
-    let testUrl = url.replace(/\/+$/, '');
-    if (!testUrl.includes('/roadmap')) testUrl += '/roadmap';
     const res = await fetch(`${testUrl}/ping.json`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1276,17 +1537,46 @@ async function saveAndTestFirebase() {
     });
 
     if (res.ok) {
-      appData.cloudConfig.firebaseUrl = url;
+      appData.cloudConfig.firebaseUrl = rootUrl;
       appData.cloudConfig.autoSync = document.getElementById('firebase-auto-sync')?.checked !== false;
       saveState();
+      initAutoSync();
       showToast('🎉 رائع! تم الاتصال بقاعدة البيانات السحابية بنجاح!', '✅');
       closeModal('cloud-sync-modal');
       syncNow();
     } else {
-      alert('تعذر الكتابة في قاعدة البيانات. يرجى التأكد من تفعيل قواعد Read و Write إلى true في تبويب Rules في Firebase.');
+      alert('تعذر الكتابة في قاعدة البيانات. يرجى التأكد من تفعيل قواعد ".read": true و ".write": true داخل "rules" في Firebase ثم الضغط على Publish.');
     }
   } catch (err) {
     alert('حدث خطأ أثناء الاتصال: ' + err.message + '\nتأكد من صحة الرابط واتصال الإنترنت.');
+  }
+}
+
+function toggleAutoSyncPreference(enabled) {
+  appData.cloudConfig.autoSync = Boolean(enabled);
+  if (!appData.cloudConfig.autoSync) {
+    clearTimeout(syncDebounceTimer);
+  }
+  saveState({ skipActiveUserKey: needsInitialIdentitySelection });
+  initAutoSync();
+}
+
+async function copyTeamInviteLink() {
+  const rootUrl = getFirebaseRootUrl(appData.cloudConfig.firebaseUrl || document.getElementById('firebase-url-input')?.value || '');
+  if (!rootUrl) {
+    alert('احفظ رابط Firebase الصحيح أولاً قبل نسخ رابط الدعوة.');
+    return;
+  }
+  if (!window.location.protocol.startsWith('http')) {
+    alert('ملف التطبيق مفتوح محلياً من الجهاز (file://). ارفع المشروع أولاً على GitHub Pages أو Vercel ثم انسخ رابط الدعوة ليعمل على هواتف الفريق.');
+    return;
+  }
+  const inviteUrl = `${window.location.origin}${window.location.pathname}?db=${encodeURIComponent(rootUrl)}`;
+  try {
+    await navigator.clipboard.writeText(inviteUrl);
+    showToast('🔗 تم نسخ رابط الدعوة الجاهز! ابعته للشباب يفتحوه مباشرة.', '✅', 4500);
+  } catch (_) {
+    prompt('انسخ هذا الرابط وأرسله لأصدقائك:', inviteUrl);
   }
 }
 
@@ -1384,8 +1674,16 @@ function importAllData(event) {
     try {
       const imported = JSON.parse(e.target.result);
       if (imported.users) {
+        const now = Date.now();
+        for (const uid in imported.users) {
+          if (imported.users[uid]) {
+            imported.users[uid].updatedAt = now;
+          }
+        }
         appData.users = { ...appData.users, ...imported.users };
+        hasPendingLocalSync = true;
         saveState();
+        triggerDebouncedCloudSync();
         renderHeaderIdentity();
         renderChallengeArena();
         renderViewingTabs();
@@ -1398,7 +1696,9 @@ function importAllData(event) {
         const activeUser = getActiveUser();
         activeUser.tasks = { ...activeUser.tasks, ...imported.tasks };
         activeUser.projects = { ...activeUser.projects, ...(imported.projects || {}) };
+        markActiveUserDirty();
         saveState();
+        triggerDebouncedCloudSync();
         renderRoadmap();
         updateAnalytics();
         alert('✅ تم دمج البيانات في ملف المستخدم النشط بنجاح!');
@@ -1420,6 +1720,8 @@ function promptReset() {
     activeUser.career = {};
     activeUser.studySessions = 0;
     activeUser.streakDays = 1;
+    activeUser.resetAt = Date.now();
+    markActiveUserDirty();
     saveState();
     triggerDebouncedCloudSync();
     renderRoadmap();
@@ -1441,6 +1743,10 @@ function openModal(id) {
 function closeModal(id) {
   const modal = document.getElementById(id);
   if (modal) modal.classList.remove('active');
+  if (id === 'switch-user-modal' && needsInitialIdentitySelection) {
+    needsInitialIdentitySelection = false;
+    saveState();
+  }
 }
 
 function showToast(message, icon = '✨', duration = 3500) {
@@ -1494,6 +1800,7 @@ function togglePomodoroTimer() {
         isPomodoroRunning = false;
         const activeUser = getActiveUser();
         activeUser.studySessions = (activeUser.studySessions || 0) + 1;
+        markActiveUserDirty();
         saveState();
         triggerDebouncedCloudSync();
         updateAnalytics();
